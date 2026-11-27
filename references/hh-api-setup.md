@@ -2,7 +2,7 @@
 
 ## Почему это важно
 
-hh.ru требует от всех приложений, обращающихся к API, передавать специальный заголовок `HH-User-Agent`. Без него запросы блокируются с ошибкой **«blacklisted user-agent»** (HTTP 403). Это **постоянное требование** — оно действует давно и применяется ко всем WebFetch и прямым API-запросам к `api.hh.ru`, `hh.ru` и зеркалам (rabota.by, hh.kz, hh1.az и т.д.).
+hh.ru требует от всех приложений, обращающихся к API, передавать специальный заголовок `HH-User-Agent`. Без него запросы блокируются с ошибкой **«blacklisted user-agent»** (HTTP 403). Это **постоянное требование** — оно действует давно и применяется ко всем прямым API-запросам к `api.hh.ru`, `hh.ru` и зеркалам (rabota.by, hh.kz, hh1.az и т.д.).
 
 ## Обязательный заголовок
 
@@ -10,7 +10,7 @@ hh.ru требует от всех приложений, обращающихс�
 HH-User-Agent: JobHunterSkill/1.0 ({contact_email})
 ```
 
-Где `{contact_email}` — контактный email регистранта из поля профиля `hh_contact_email` (если не задано — email пользователя).
+Где `{contact_email}` — контактный email регистранта из поля `hh_contact_email` в `data/profile.json` (если не задано — поле `email`).
 
 Пример:
 ```
@@ -19,22 +19,25 @@ HH-User-Agent: JobHunterSkill/1.0 (user@example.com)
 
 ## Как передавать заголовок
 
-Все запросы к hh.ru через WebFetch или REST API должны включать этот заголовок. В коде скилла:
+Все прямые REST API запросы к hh.ru должны включать этот заголовок. В `scripts/lib/vacancy-core.js` уже есть хелпер `buildHhUserAgent(profile)`:
 
 ```js
-const hhUserAgent = `JobHunterSkill/1.0 (${profile.hh_contact_email || profile.email || 'user@example.com'})`;
+const { buildHhUserAgent } = require('./scripts/lib/vacancy-core');
+const hhUserAgent = buildHhUserAgent(profile);
 
-// Добавлять к каждому запросу:
+// Добавлять к каждому API-запросу:
 fetch('https://api.hh.ru/...', {
   headers: { 'HH-User-Agent': hhUserAgent }
 });
 ```
 
-## Поля профиля (добавить в job-hunter-profile.md)
+## Поля профиля (в `data/profile.json`)
 
-```yaml
-hh_client_id: ""          # Client ID из dev.hh.ru после регистрации приложения
-hh_contact_email: ""      # Email для заголовка HH-User-Agent
+```json
+{
+  "hh_client_id": "",
+  "hh_contact_email": ""
+}
 ```
 
 ## Регистрация на dev.hh.ru (рекомендуется для полного API-доступа)
@@ -81,6 +84,6 @@ hh_contact_email: ""      # Email для заголовка HH-User-Agent
 
 Если прогон сообщает `blacklisted user-agent`:
 1. В этом запросе не было заголовка `HH-User-Agent` или он был дефолтным.
-2. Добавить заголовок **ко всем** WebFetch и API-запросам к любому домену hh.ru.
-3. Если регистрация на dev.hh.ru уже выполнена — проверить, что `hh_client_id` и `hh_contact_email` заполнены в профиле.
+2. Добавить заголовок **ко всем** API-запросам к любому домену hh.ru (через `buildHhUserAgent(profile)`).
+3. Если регистрация на dev.hh.ru уже выполнена — проверить, что `hh_client_id` и `hh_contact_email` заполнены в `data/profile.json`.
 4. Это не временная блокировка — это постоянная политика. Повторные попытки без исправления не помогут.

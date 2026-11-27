@@ -1,5 +1,7 @@
 # Deduplication reference (v1.0, Stage 3)
 
+> **Executable source of truth (Antigravity):** Implemented in **`scripts/lib/vacancy-core.js`** (`normText`, `normCompany`, `normUrl`, `trigramSim`, `vacancyFingerprint`, `mergeVacancies`, `dedupVacancies`, `buildDedupHistory`) and invoked automatically by **`node scripts/filter-pipeline.js`** before `checkFreshness()` and `filterFull()`.
+
 ## Why deduplication matters
 
 The same vacancy often appears on multiple platforms (hh.ru, getmatch, habr, LinkedIn, Telegram channels) simultaneously, or the same posting is re-published with a new URL after some days. Without deduplication:
@@ -66,8 +68,9 @@ A `vacancy_id` exact match (score 100) is an instant confident duplicate regardl
 window.normText = s => (s || '').toLowerCase().replace(/[«»""''\-–—\/\\|]/g, ' ').replace(/\s+/g, ' ').trim();
 
 // Company normaliser: strip legal form suffixes (ООО, АО, Inc, Ltd, GmbH, etc.)
+// Uses Unicode-safe boundaries (JS \b does not match Cyrillic characters).
 window.normCompany = s => window.normText(s)
-  .replace(/\b(ооо|оао|зао|пао|ао|нко|ип|inc\.?|ltd\.?|llc\.?|gmbh|s\.?a\.?|b\.?v\.?|corp\.?)\b/gi, '')
+  .replace(/(?<![а-яёa-z0-9])(?:ооо|оао|зао|пао|ао|нко|ип|inc\.?|ltd\.?|llc\.?|gmbh|s\.?a\.?|b\.?v\.?|corp\.?)(?![а-яёa-z0-9])/gi, '')
   .replace(/\s+/g, ' ').trim();
 
 // URL normaliser: remove scheme, www., query string, trailing slash

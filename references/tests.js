@@ -1,140 +1,16 @@
 #!/usr/bin/env node
 'use strict';
 
-// ─── Polyfill window for Node.js ───────────────────────────────────────────
-const window = {};
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
 
-// ─── Paste filter implementation verbatim from references/filters.md ───────
-window.W = s => new RegExp('(^|[^а-яёa-z0-9])(?:' + s + ')([^а-яёa-z0-9]|$)', 'i');
-const esc = k => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const wordRe = k => new RegExp('(^|[^а-яёa-z0-9])' + esc(k) + '([^а-яёa-z0-9]|$)', 'i');
+// ─── Load canonical production core (single source of truth) ───────────────
+const core = require('../scripts/lib/vacancy-core');
+const window = { ...core };
 
-window.requirementsBlock = (desc) => {
-  const text = (desc || '').replace(/\r/g, '');
-  const head = /^\s*(требовани[яй]|ожидани[яй]|обязанности|задачи|чем\s+предстоит\s+заниматься|что\s+нужно\s+делать|requirements|responsibilities|you\s+will|what\s+you.ll\s+do|будет\s+плюсом|желательно|nice\s+to\s+have|условия|мы\s+предлагаем|о\s+компании|бонусы)[^\n]{0,40}:?\s*$/gim;
-  const marks = [...text.matchAll(head)].map(m => ({ i: m.index, name: m[1].toLowerCase() }));
-  if (!marks.length) return text;   // no structure => whole text (safe default)
-  const counts = /^(требовани|ожидани|обязанност|задачи|чем|что\s+нужно|requirements|responsibilities|you|what)/;
-  let out = '';
-  marks.forEach((m, k) => { if (counts.test(m.name)) out += text.slice(m.i, marks[k + 1] ? marks[k + 1].i : text.length) + '\n'; });
-  return out.trim() || '';   // structure found but no requirements sections => empty (fix BUG-6)
-};
-
-window.filterFull = (name, desc, vac, profile) => {
-  if (vac && vac.employment?.id === 'probation') return { pass: false, reason: 'probation-hh' };
-  const titleOnly = (name || '').replace(/\s+/g, ' ').trim();
-  const full = (titleOnly + ' ' + (desc || '')).replace(/\s+/g, ' ');
-  // Pass 1: title-only hard stops (before keyword match — fix BUG-B, BUG-C)
-  if (profile.experience_level && profile.experience_level !== 'junior') {
-    if (/стажировк|стажер|стажёр|стажёром|ученик|ищем\s+стаж/i.test(titleOnly)) return { pass: false, reason: 'intern' };
-    if (window.W('junior|intern|trainee|apprentice').test(titleOnly)) return { pass: false, reason: 'junior' };
-    if (/младший\s+аналитик/i.test(titleOnly)) return { pass: false, reason: 'junior' };
-  }
-  for (const r of (profile.role_exclusions || [])) if (wordRe(r).test(titleOnly)) return { pass: false, reason: 'role-excluded:' + r };
-  // Pass 2: role match
-  const roles = (profile.keywords || []).concat(profile.job_title ? [profile.job_title] : []).map(esc).join('|');
-  if (roles && !new RegExp(roles, 'i').test(titleOnly)) return { pass: false, reason: 'role-mismatch' };
-  // Pass 3: personal filters (fix BUG-A: резидент[а-яё]* covers резидентов/резидента etc.)
-  if ((profile.geo_exclusions || []).some(g => /^ru-only$/i.test(g)) &&
-      /удалённо\s+по\s+Росси|удаленно\s+по\s+Росси|удалённо\s+по\s+РФ|удаленно\s+по\s+РФ|на\s+территории\s+РФ|на\s+территории\s+России|работ[а-яё]*\s+в\s+РФ|только\s+в\s+РФ|только\s+в\s+России|резидент[а-яё]*\s+РФ|только\s+для\s+граждан\s+РФ|только\s+граждан[а-яё]*\s+РФ/i.test(full))
-    return { pass: false, reason: 'RU-only' };
-  const globalB = profile.user_blockers_global || profile.user_blockers || [];
-  for (const b of globalB) if (wordRe(b).test(full)) return { pass: false, reason: 'blocker-global:' + b };
-  const req = window.requirementsBlock(desc);
-  const reqFull = titleOnly + (req ? ' ' + req : '');
-  for (const b of (profile.user_blockers_tech || [])) if (wordRe(b).test(reqFull)) return { pass: false, reason: 'blocker-tech:' + b };
-  const checks = ['experience-level', 'role-exclusions', 'role-match', 'geo-exclusions', 'blockers-global', 'blockers-tech'];
-  return { pass: true, checks };
-};
-
-// ─── Paste dedup implementation verbatim from references/dedup.md ───────────
-window.normText = s => (s || '').toLowerCase().replace(/[«»""''\-–—\/\\|]/g, ' ').replace(/\s+/g, ' ').trim();
-window.normCompany = s => window.normText(s)
-  .replace(/\b(ооо|оао|зао|пао|ао|нко|ип|inc\.?|ltd\.?|llc\.?|gmbh|s\.?a\.?|b\.?v\.?|corp\.?)\b/gi, '')
-  .replace(/\s+/g, ' ').trim();
-window.normUrl = u => {
-  if (!u) return '';
-  try {
-    const p = new URL(u.startsWith('http') ? u : 'https://' + u);
-    return (p.hostname.replace(/^www\./, '') + p.pathname).replace(/\/$/, '').toLowerCase();
-  } catch { return (u || '').toLowerCase().trim(); }
-};
-window.trigramSim = (a, b) => {
-  if (!a || !b) return 0;
-  const tri = s => { const t = new Set(); for (let i = 0; i < s.length - 2; i++) t.add(s.slice(i, i + 3)); return t; };
-  const ta = tri(a), tb = tri(b);
-  let inter = 0;
-  ta.forEach(g => { if (tb.has(g)) inter++; });
-  return (2 * inter) / (ta.size + tb.size || 1);
-};
-window.vacancyFingerprint = (a, b) => {
-  const signals = [];
-  let score = 0;
-  if (a.id && b.id && a.id === b.id) return { score: 100, signals: ['exact-id'] };
-  const normA_url = window.normUrl(a.url);
-  const normB_url = window.normUrl(b.url);
-  if (normA_url && normB_url && normA_url === normB_url) {
-    signals.push('exact-url'); score += 90;
-  } else if (normA_url && normB_url) {
-    const canon = u => u.split('?')[0];
-    if (canon(normA_url) === canon(normB_url)) { signals.push('canonical-url'); score += 80; }
-  }
-  const compA = window.normCompany(a.company), compB = window.normCompany(b.company);
-  const titleA = window.normText(a.title), titleB = window.normText(b.title);
-  if (compA && compB && compA === compB) {
-    if (titleA && titleB && titleA === titleB) { signals.push('exact-company-title'); score += 60; }
-    else if (titleA && titleB) {
-      const sim = window.trigramSim(titleA, titleB);
-      if (sim >= 0.85) { signals.push('company-match+title-sim:' + sim.toFixed(2)); score += 50; }
-    }
-  }
-  if (score === 0) return { score: 0, signals: ['distinct'] };
-  if (a.location && b.location) {
-    const locA = window.normText(a.location), locB = window.normText(b.location);
-    if (locA && locB && locA === locB) { signals.push('location-match'); score += 10; }
-  }
-  if (a.posted_date && b.posted_date) {
-    const diff = Math.abs(new Date(a.posted_date) - new Date(b.posted_date)) / 86400000;
-    if (diff <= 7) { signals.push('date-within-7d'); score += 5; }
-  }
-  if (a.salary_min != null && b.salary_min != null && a.salary_min > 0 && b.salary_min > 0) {
-    const ratio = Math.abs(a.salary_min - b.salary_min) / Math.max(a.salary_min, b.salary_min);
-    if (ratio <= 0.1) { signals.push('salary-match'); score += 5; }
-  }
-  return { score, signals };
-};
-window.mergeVacancies = (canonical, duplicate) => {
-  const seen_in = [...(canonical.seen_in || [{ platform: canonical.platform, url: canonical.url, id: canonical.id, posted_date: canonical.posted_date, source_channel: canonical.source_channel || null, tg_message_link: canonical.tg_message_link || null }])];
-  seen_in.push({ platform: duplicate.platform, url: duplicate.url, id: duplicate.id, posted_date: duplicate.posted_date, source_channel: duplicate.source_channel || null, tg_message_link: duplicate.tg_message_link || null });
-  const dates = seen_in.map(s => s.posted_date).filter(Boolean).sort();
-  return { ...canonical, seen_in, posted_date: dates[0] || canonical.posted_date, dedup_confidence: 'confident', dedup_flag: null };
-};
-window.dedupVacancies = (raw, history) => {
-  const result = [], usedIdx = new Set();
-  for (let i = 0; i < raw.length; i++) {
-    if (usedIdx.has(i)) continue;
-    let canonical = { ...raw[i] };
-    if (!canonical.seen_in) canonical.seen_in = [{ platform: canonical.platform, url: canonical.url, id: canonical.id, posted_date: canonical.posted_date, source_channel: canonical.source_channel || null, tg_message_link: canonical.tg_message_link || null }];
-    for (let j = i + 1; j < raw.length; j++) {
-      if (usedIdx.has(j)) continue;
-      const fp = window.vacancyFingerprint(canonical, raw[j]);
-      if (fp.score >= 70) { canonical = window.mergeVacancies(canonical, raw[j]); usedIdx.add(j); }
-      else if (fp.score >= 50) {
-        canonical = window.mergeVacancies(canonical, raw[j]);
-        canonical.dedup_confidence = 'probable'; canonical.dedup_flag = 'probable'; canonical.dedup_signals = fp.signals;
-        usedIdx.add(j);
-      }
-    }
-    for (const h of (history || [])) {
-      const fp = window.vacancyFingerprint(canonical, h);
-      if (fp.score >= 70) { canonical.seen_before = true; canonical.seen_before_id = h.id; break; }
-    }
-    result.push(canonical);
-  }
-  return result;
-};
-
-// ─── Mari's real profile (from /areas/job-hunter-profile.md) ────────────────
+// ─── Synthetic test profile fixture ────────────────────────────────────────
 const PROFILE = {
   job_title: "системный аналитик",
   keywords: [
@@ -836,39 +712,8 @@ runDedup('T-59', 'dedup-no-data-loss', () => {
 }, 'T-59: 3 разные вакансии — все сохраняются после дедупликации, у каждой есть seen_in');
 
 // ════════════════════════════════════════════════════════════════════════════
-// FRESHNESS TESTS (T-60–T-67) — Stage 4
+// FRESHNESS TESTS (T-60–T-67) — Stage 4 (loaded from scripts/lib/vacancy-core.js)
 // ════════════════════════════════════════════════════════════════════════════
-
-// checkFreshness implementation (copied from references/freshness.md)
-window.checkFreshness = (vacancy, profile) => {
-  const maxAge = (profile && profile.max_vacancy_age_days) || 30;
-  const daysBetween = (a, b) => {
-    const msA = (a instanceof Date) ? a.getTime() : new Date(a).getTime();
-    const msB = (b instanceof Date) ? b.getTime() : new Date(b).getTime();
-    if (isNaN(msA) || isNaN(msB)) return null;
-    return Math.floor(Math.abs(msB - msA) / 86400000);
-  };
-  const now = new Date();
-  if (vacancy.closed === true || vacancy.status === 'closed') {
-    return { freshness: 'закрыта', reason: 'vacancy marked closed by employer' };
-  }
-  if (vacancy.page_available === false) {
-    return { freshness: 'вероятно устарела', reason: 'page unavailable (closure unconfirmed)' };
-  }
-  const refDate = vacancy.published_at || vacancy.updated_at || vacancy.verified_at || null;
-  if (!refDate) {
-    return { freshness: 'неизвестно', reason: 'no date available (published_at, updated_at and verified_at all absent)' };
-  }
-  const age = daysBetween(refDate, now);
-  if (age === null) {
-    return { freshness: 'неизвестно', reason: 'date present but unparseable: ' + String(refDate) };
-  }
-  if (age <= maxAge) {
-    const src = vacancy.published_at ? 'published_at' : vacancy.updated_at ? 'updated_at' : 'verified_at';
-    return { freshness: 'актуальна', reason: `${age} days old (threshold ${maxAge}, source: ${src})` };
-  }
-  return { freshness: 'вероятно устарела', reason: `${age} days old (threshold ${maxAge}, source: ${vacancy.published_at ? 'published_at' : vacancy.updated_at ? 'updated_at' : 'verified_at'})` };
-};
 
 // Helper: build a date string N days ago from today
 const daysAgo = (n) => {
@@ -1077,13 +922,305 @@ if (fFailed > 0) {
   console.log('');
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// ANTIGRAVITY PIPELINE & CLI TESTS (T-68–T-74)
+// ════════════════════════════════════════════════════════════════════════════
+
+const agyTests = [];
+let aPassed = 0, aFailed = 0;
+
+const runAgy = (id, scenario, fn, notes) => {
+  let ok, detail;
+  try {
+    const r = fn();
+    ok = r.ok !== false;
+    detail = r.detail || '';
+  } catch (e) {
+    ok = false;
+    detail = 'threw: ' + e.message;
+  }
+  agyTests.push({ id, scenario, ok, notes, detail });
+};
+
+runAgy('T-68', 'salary-check-currencies', () => {
+  const prof = { salary_floor: 3000, salary_currency: 'USD', show_no_salary: true };
+  if (!core.checkSalary({ salary_min: 3500, salary_currency: 'USD' }, prof).pass) return { ok: false, detail: '3500 USD should pass 3000 USD' };
+  if (core.checkSalary({ salary_max: 2000, salary_currency: 'USD' }, prof).pass) return { ok: false, detail: '2000 USD should fail 3000 USD' };
+  if (!core.checkSalary({ salary_min: 2900, salary_currency: 'EUR' }, prof).pass) return { ok: false, detail: '2900 EUR (~3045 USD) should pass 3000 USD' };
+  if (!core.checkSalary({}, prof).pass) return { ok: false, detail: 'no salary should pass when show_no_salary=true' };
+  if (core.checkSalary({}, { ...prof, show_no_salary: false }).pass) return { ok: false, detail: 'no salary should fail when show_no_salary=false' };
+  return { ok: true };
+}, 'T-68: checkSalary() — USD/EUR конвертация и show_no_salary');
+
+runAgy('T-69', 'test-assignment-detection', () => {
+  if (!core.hasTestAssignment({ has_test: true })) return { ok: false, detail: 'has_test:true missed' };
+  if (!core.hasTestAssignment({ full_description: 'Для отклика нужно выполнить тестовое задание.' })) return { ok: false, detail: 'RU phrase missed' };
+  if (!core.hasTestAssignment({ description: 'Short test task before interview' })) return { ok: false, detail: 'EN phrase missed' };
+  if (core.hasTestAssignment({ full_description: 'Опыт написания автотестов приветствуется' })) return { ok: false, detail: 'false positive on автотесты' };
+  return { ok: true };
+}, 'T-69: hasTestAssignment() — детектирует тестовые задания без ложных срабатываний');
+
+runAgy('T-70', 'platform-applied-key-mapping', () => {
+  if (core.derivePlatformAppliedKey('hh.ru') !== 'applied_ids') return { ok: false, detail: 'hh.ru mismatch' };
+  if (core.derivePlatformAppliedKey('career.habr.com') !== 'habr_applied_ids') return { ok: false, detail: 'habr mismatch' };
+  if (core.derivePlatformAppliedKey('geekjob.ru') !== 'geekjob_applied_ids') return { ok: false, detail: 'geekjob mismatch' };
+  if (core.derivePlatformAppliedKey('https://www.getmatch.ru/vacancies') !== 'getmatch_applied_ids') return { ok: false, detail: 'getmatch mismatch' };
+  return { ok: true };
+}, 'T-70: derivePlatformAppliedKey() — корректные ключи {platform}_applied_ids');
+
+runAgy('T-71', 'pending-item-freshness', () => {
+  if (core.checkPendingItemFreshness({ received_date: daysAgo(5) }, PROFILE).freshness !== 'актуально') return { ok: false, detail: '5d should be актуально' };
+  if (core.checkPendingItemFreshness({ received_date: daysAgo(60) }, PROFILE).freshness !== 'вероятно устарело') return { ok: false, detail: '60d should be вероятно устарело' };
+  if (core.checkPendingItemFreshness({}, PROFILE).freshness !== 'неизвестно') return { ok: false, detail: 'missing date should be неизвестно' };
+  return { ok: true };
+}, 'T-71: checkPendingItemFreshness() — актуально / вероятно устарело / неизвестно');
+
+runAgy('T-72', 'cli-filter-pipeline-e2e', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jh-pipe-'));
+  try {
+    const profilePath = path.join(tmpDir, 'profile.json');
+    const rawPath = path.join(tmpDir, 'raw.json');
+    const dedupPath = path.join(tmpDir, 'deduped.json');
+    const outPath = path.join(tmpDir, 'filtered.json');
+
+    fs.writeFileSync(profilePath, JSON.stringify({
+      ...PROFILE,
+      max_vacancy_age_days: 30,
+      salary_floor: 200000,
+      salary_currency: 'RUR',
+      show_no_salary: true,
+      applied_ids: ['999'],
+      platforms: [{ name: 'newboard', domains: ['newboard.io'], login_confirmed: false }],
+    }));
+
+    fs.writeFileSync(rawPath, JSON.stringify([
+      { id: 'hh_999', platform: 'hh.ru', title: 'Системный аналитик', company: 'SkipMe', url: 'https://hh.ru/vacancy/999', posted_date: daysAgo(2), full_description: 'REST API' },
+      { id: 'hh_1', platform: 'hh.ru', title: 'Системный аналитик', company: 'Acme', url: 'https://hh.ru/vacancy/1', location: 'Удалённо', posted_date: daysAgo(3), full_description: 'Требования:\nREST API, SQL\nБудет плюсом:\nOracle APEX' },
+      { id: 'gm_1', platform: 'getmatch', title: 'Системный аналитик', company: 'ООО Acme', url: 'https://getmatch.ru/v/1', location: 'Удалённо', posted_date: daysAgo(3), full_description: 'Требования:\nREST API, SQL' },
+      { id: 'hh_2', platform: 'hh.ru', title: 'Системный аналитик', company: 'TestCorp', url: 'https://hh.ru/vacancy/2', posted_date: daysAgo(2), full_description: 'Требования:\nREST API. Нужно выполнить тестовое задание.' },
+      { id: 'hh_3', platform: 'hh.ru', title: 'Системный аналитик', company: 'OldCorp', url: 'https://hh.ru/vacancy/3', posted_date: daysAgo(60), full_description: 'Требования:\nREST API' },
+      { id: 'nb_4', platform: 'newboard', title: 'Product Analyst', company: 'Nova', url: 'https://newboard.io/jobs/4', posted_date: null, full_description: 'Requirements:\nSQL, Python' },
+    ]));
+
+    const scriptPath = path.resolve(__dirname, '../scripts/filter-pipeline.js');
+    execFileSync(process.execPath, [scriptPath, '--raw', rawPath, '--profile', profilePath, '--dedup-out', dedupPath, '--out', outPath], { stdio: 'pipe' });
+
+    const out = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+    if (out.summary.suppressed_already_applied_or_reviewed !== 1) return { ok: false, detail: 'expected 1 suppressed, got ' + out.summary.suppressed_already_applied_or_reviewed };
+    if (out.summary.confident_merges !== 1) return { ok: false, detail: 'expected 1 confident merge, got ' + out.summary.confident_merges };
+    if (out.summary.auto_apply_count !== 1) return { ok: false, detail: 'expected 1 auto_apply (hh_1), got ' + out.summary.auto_apply_count };
+    if (out.summary.manual_count !== 2) return { ok: false, detail: 'expected 2 manual (hh_2 test + nb_4 reg), got ' + out.summary.manual_count };
+    if (out.summary.blocked_count !== 1) return { ok: false, detail: 'expected 1 blocked (hh_3 stale), got ' + out.summary.blocked_count };
+    const nb = out.vacancies.find(v => v.id === 'nb_4');
+    if (nb.freshness_status !== 'неизвестно') return { ok: false, detail: 'nb_4 freshness should be неизвестно, got ' + nb.freshness_status };
+    return { ok: true };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}, 'T-72: CLI filter-pipeline.js E2E (suppression + dedup + freshness + filter + manual routing)');
+
+runAgy('T-73', 'cli-profile-store-e2e', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jh-prof-'));
+  try {
+    const profilePath = path.join(tmpDir, 'profile.json');
+    const scriptPath = path.resolve(__dirname, '../scripts/profile-store.js');
+    execFileSync(process.execPath, [scriptPath, 'init', '--profile', profilePath], { stdio: 'pipe' });
+    execFileSync(process.execPath, [scriptPath, 'add-applied', '--platform', 'career.habr.com', '--id', '1000140395', '--profile', profilePath], { stdio: 'pipe' });
+    execFileSync(process.execPath, [scriptPath, 'add-applied', '--platform', 'career.habr.com', '--id', '1000140395', '--profile', profilePath], { stdio: 'pipe' });
+    execFileSync(process.execPath, [scriptPath, 'add-applied', '--platform', 'geekjob.ru', '--id', 'gj_42', '--profile', profilePath], { stdio: 'pipe' });
+    execFileSync(process.execPath, [scriptPath, 'add-manual-reviewed', '--id', 'hh_777', '--profile', profilePath], { stdio: 'pipe' });
+    execFileSync(process.execPath, [scriptPath, 'set-date', '--field', 'last_run_date', '--value', '2026-11-26', '--profile', profilePath], { stdio: 'pipe' });
+    execFileSync(process.execPath, [scriptPath, 'show', '--profile', profilePath], { stdio: 'pipe' });
+
+    const prof = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+    if (prof.habr_applied_ids.length !== 1 || prof.habr_applied_ids[0] !== '1000140395') return { ok: false, detail: 'habr_applied_ids idempotency failed' };
+    if (!prof.geekjob_applied_ids || prof.geekjob_applied_ids[0] !== 'gj_42') return { ok: false, detail: 'geekjob_applied_ids missing' };
+    if (!prof.manual_reviewed.includes('hh_777')) return { ok: false, detail: 'manual_reviewed missing' };
+    if (prof.last_run_date !== '2026-11-26') return { ok: false, detail: 'last_run_date mismatch' };
+    return { ok: true };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}, 'T-73: CLI profile-store.js E2E (init, add-applied idempotency, manual-reviewed, set-date, show)');
+
+runAgy('T-74', 'hh-helpers', () => {
+  const ua = core.buildHhUserAgent({ hh_contact_email: 'dev@example.com' });
+  if (ua !== 'JobHunterSkill/1.0 (dev@example.com)') return { ok: false, detail: 'UA mismatch: ' + ua };
+  const url = core.buildHhSearchUrl({ keywords: ['system analyst', 'data analyst'], work_format: 'remote' }, 2);
+  if (!url.includes('NAME%3A(') || !url.includes('work_format=REMOTE') || !url.includes('page=2')) {
+    return { ok: false, detail: 'HH URL mismatch: ' + url };
+  }
+  return { ok: true };
+}, 'T-74: buildHhUserAgent() и buildHhSearchUrl()');
+
+runAgy('T-75', 'exclude-employers-stealth', () => {
+  const stealthProf = { ...PROFILE, exclude_employers: ['Альфа-Банк', 'Acme Corp'] };
+  const r1 = core.filterFull('Системный аналитик', 'REST API, SQL', { company: 'ООО Альфа-Банк' }, stealthProf);
+  if (r1.pass || !r1.reason.startsWith('employer-excluded:')) return { ok: false, detail: 'company match failed: ' + JSON.stringify(r1) };
+  const r2 = core.filterFull('Системный аналитик', 'Проект для компании Acme Corp, REST API', { company: 'HR Agency' }, stealthProf);
+  if (r2.pass || !r2.reason.startsWith('employer-excluded:')) return { ok: false, detail: 'description mention failed: ' + JSON.stringify(r2) };
+  const r3 = core.filterFull('Системный аналитик', 'REST API, SQL', { company: 'Ozon' }, stealthProf);
+  if (!r3.pass) return { ok: false, detail: 'unrelated company should pass: ' + JSON.stringify(r3) };
+  return { ok: true };
+}, 'T-75: exclude_employers (стелс-защита по компании с ООО и по упоминанию в описании)');
+
+runAgy('T-76', 'side-gig-exclude-full-time-only', () => {
+  const gigProf = { ...PROFILE, engagement_type: ['part-time', 'project'], exclude_full_time_only: true };
+  const r1 = core.filterFull('Системный аналитик', 'REST API, SQL', { employment: { id: 'full' } }, gigProf);
+  if (r1.pass || r1.reason !== 'full-time-only') return { ok: false, detail: 'employment=full should block: ' + JSON.stringify(r1) };
+  const r2 = core.filterFull('Системный аналитик', 'Условия: График работы 5/2, полный рабочий день.', {}, gigProf);
+  if (r2.pass || r2.reason !== 'full-time-only') return { ok: false, detail: '5/2 full-day text should block: ' + JSON.stringify(r2) };
+  const r3 = core.filterFull('Системный аналитик', 'Возможна частичная занятость / part-time, REST API', { employment: { id: 'full' } }, gigProf);
+  if (!r3.pass) return { ok: false, detail: 'explicit part-time mention should pass: ' + JSON.stringify(r3) };
+  const r4 = core.filterFull('Системный аналитик', 'Проектная работа на 3 месяца, SQL', { employment: { id: 'project' } }, gigProf);
+  if (!r4.pass) return { ok: false, detail: 'project employment should pass: ' + JSON.stringify(r4) };
+  return { ok: true };
+}, 'T-76: exclude_full_time_only отсекает 5/2 full-time, но пропускает part-time/проектные роли');
+
+runAgy('T-77', 'hh-search-url-side-gig', () => {
+  const gigUrl = core.buildHhSearchUrl({
+    keywords: ['system analyst'],
+    work_format: 'remote',
+    engagement_type: ['part-time', 'project'],
+    flexible_schedule: true,
+  });
+  if (!gigUrl.includes('employment=part') || !gigUrl.includes('employment=project') || !gigUrl.includes('schedule=flexible')) {
+    return { ok: false, detail: 'side-gig params missing in URL: ' + gigUrl };
+  }
+  const fullUrl = core.buildHhSearchUrl({ keywords: ['system analyst'], work_format: 'remote', engagement_type: ['full-time'] });
+  if (fullUrl.includes('employment=part') || fullUrl.includes('schedule=flexible')) {
+    return { ok: false, detail: 'full-time URL should not include part-time params: ' + fullUrl };
+  }
+  return { ok: true };
+}, 'T-77: buildHhSearchUrl() добавляет employment=part/project и schedule=flexible для подработки');
+
+runAgy('T-78', 'execution-mode-safety-lock', () => {
+  // Even if execution_mode is wrongly set to 'autonomous', is_self=false MUST force search_only
+  const forced = core.getEffectiveExecutionMode({ is_self: false, execution_mode: 'autonomous' });
+  if (forced !== 'search_only') return { ok: false, detail: 'is_self=false must force search_only, got ' + forced };
+
+  const { runPipeline } = require('../scripts/filter-pipeline');
+  const raw = [{ id: 'hh_10', platform: 'hh.ru', title: 'Системный аналитик', company: 'Beta', url: 'https://hh.ru/vacancy/10', posted_date: daysAgo(1), full_description: 'REST API, SQL' }];
+
+  const otherRes = runPipeline(raw, { ...PROFILE, is_self: false, execution_mode: 'autonomous' });
+  if (otherRes.summary.execution_mode !== 'search_only' || otherRes.summary.auto_apply_count !== 0 || otherRes.summary.manual_count !== 1) {
+    return { ok: false, detail: 'other-CV safety lock failed: ' + JSON.stringify(otherRes.summary) };
+  }
+
+  const draftRes = runPipeline(raw, { ...PROFILE, is_self: true, execution_mode: 'draft_and_confirm' });
+  if (!draftRes.summary.requires_confirmation || !draftRes.filtered[0].awaiting_confirmation) {
+    return { ok: false, detail: 'draft_and_confirm flags missing: ' + JSON.stringify(draftRes.summary) };
+  }
+  return { ok: true };
+}, 'T-78: жёсткая блокировка авто-отклика для чужих CV (is_self=false -> search_only) и draft_and_confirm');
+
+runAgy('T-79', 'multi-profile-cli-isolation', () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'jh-multi-'));
+  try {
+    const storeScript = path.resolve(__dirname, '../scripts/profile-store.js');
+    const pipeScript = path.resolve(__dirname, '../scripts/filter-pipeline.js');
+
+    // Create 3 isolated profiles: main, side-gig, friend-anna
+    execFileSync(process.execPath, [storeScript, 'create', 'main', '--owner', 'Mikhail', '--mode', 'autonomous', '--activate', '--data-dir', tmpData], { stdio: 'pipe' });
+    execFileSync(process.execPath, [storeScript, 'create', 'side-gig', '--side-gig', '--owner', 'Mikhail', '--data-dir', tmpData], { stdio: 'pipe' });
+    execFileSync(process.execPath, [storeScript, 'create', 'friend-anna', '--other', '--owner', 'Anna', '--data-dir', tmpData], { stdio: 'pipe' });
+
+    // Record applied ID in main ONLY
+    execFileSync(process.execPath, [storeScript, 'add-applied', '--profile-id', 'main', '--platform', 'hh.ru', '--id', '555', '--data-dir', tmpData], { stdio: 'pipe' });
+
+    // Verify list & switch active profile
+    const listOut = execFileSync(process.execPath, [storeScript, 'list', '--data-dir', tmpData], { encoding: 'utf8' });
+    if (!listOut.includes('* main') || !listOut.includes('side-gig') || !listOut.includes('friend-anna')) {
+      return { ok: false, detail: 'list output incomplete: ' + listOut };
+    }
+    execFileSync(process.execPath, [storeScript, 'use', 'side-gig', '--data-dir', tmpData], { stdio: 'pipe' });
+
+    // Verify side-gig preset fields
+    const gigPath = JSON.parse(execFileSync(process.execPath, [storeScript, 'path', '--profile-id', 'side-gig', '--data-dir', tmpData], { encoding: 'utf8' })).profile_path;
+    const gigProf = JSON.parse(fs.readFileSync(gigPath, 'utf8'));
+    if (gigProf.execution_mode !== 'draft_and_confirm' || !gigProf.exclude_full_time_only || !gigProf.engagement_type.includes('part-time')) {
+      return { ok: false, detail: 'side-gig preset mismatch: ' + JSON.stringify(gigProf) };
+    }
+
+    // Run filter-pipeline for friend-anna with hh_555 (applied in main, NOT applied in friend-anna)
+    const annaPaths = JSON.parse(execFileSync(process.execPath, [storeScript, 'path', '--profile-id', 'friend-anna', '--data-dir', tmpData], { encoding: 'utf8' }));
+    const annaProf = JSON.parse(fs.readFileSync(annaPaths.profile_path, 'utf8'));
+    annaProf.job_title = 'системный аналитик';
+    annaProf.keywords = ['системный аналитик'];
+    fs.writeFileSync(annaPaths.profile_path, JSON.stringify(annaProf, null, 2));
+
+    const rawPath = path.join(annaPaths.runs_dir, '2026-11-26', 'raw.json');
+    const outPath = path.join(annaPaths.runs_dir, '2026-11-26', 'filtered.json');
+    fs.mkdirSync(path.dirname(rawPath), { recursive: true });
+    fs.writeFileSync(rawPath, JSON.stringify([
+      { id: 'hh_555', platform: 'hh.ru', title: 'Системный аналитик', company: 'Alpha', url: 'https://hh.ru/vacancy/555', posted_date: daysAgo(1), full_description: 'REST API' },
+    ]));
+
+    execFileSync(process.execPath, [pipeScript, '--raw', rawPath, '--profile-id', 'friend-anna', '--out', outPath, '--data-dir', tmpData], { stdio: 'pipe' });
+    const out = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+    if (out.summary.suppressed_already_applied_or_reviewed !== 0) {
+      return { ok: false, detail: 'main applied_ids leaked into friend-anna!' };
+    }
+    if (out.summary.execution_mode !== 'search_only' || out.summary.auto_apply_count !== 0 || out.summary.manual_count !== 1) {
+      return { ok: false, detail: 'friend-anna must stay search_only with 1 manual item: ' + JSON.stringify(out.summary) };
+    }
+    return { ok: true };
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+}, 'T-79: CLI мультипрофили E2E (изоляция applied_ids, пресеты --side-gig и --other, list/use/path)');
+
+runAgy('T-80', 'cli-render-html-report', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jh-html-'));
+  try {
+    const mdPath = path.join(tmpDir, 'report.md');
+    const htmlPath = path.join(tmpDir, 'report.html');
+    fs.writeFileSync(mdPath, [
+      '# Отчёт — тест',
+      '',
+      '## Требуют ручного отклика [1]',
+      '| Платформа | Вакансия | Свежесть |',
+      '|---|---|---|',
+      '| hh.ru | [2D Artist](https://hh.ru/vacancy/1) **Match: High (9/10)** | актуальна |',
+      '',
+      '## Приложение 1: Письма',
+      '> Добрый день, команда! Вот письмо.',
+    ].join('\n'));
+    const scriptPath = path.resolve(__dirname, '../scripts/render-html-report.js');
+    execFileSync(process.execPath, [scriptPath, '--in', mdPath, '--out', htmlPath], { stdio: 'pipe' });
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    if (!html.includes('badge-high') || !html.includes('pill-fresh') || !html.includes('copy-btn') || !html.includes('https://hh.ru/vacancy/1')) {
+      return { ok: false, detail: 'rendered HTML missing expected badges/copy button/link' };
+    }
+    return { ok: true };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}, 'T-80: CLI render-html-report.js (таблицы, бейджи Match/Свежесть, кнопки копирования писем)');
+
+console.log('\n╔══════════════════════════════════════════════════════════════╗');
+console.log('║        ANTIGRAVITY CORE & CLI TESTS (T-68–T-80)             ║');
+console.log('╚══════════════════════════════════════════════════════════════╝\n');
+
+console.log(`${'ID'.padEnd(6)} ${'SCENARIO'.padEnd(36)} RESULT`);
+console.log('─'.repeat(64));
+for (const t of agyTests) {
+  const mark = t.ok ? '✓' : '✗';
+  const detail = t.ok ? '' : '  ← ' + (t.detail || t.notes);
+  console.log(`${t.id.padEnd(6)} ${t.scenario.padEnd(36)} ${mark}${detail}`);
+  if (t.ok) aPassed++; else aFailed++;
+}
+console.log('─'.repeat(64));
+console.log(`\nИТОГО (Antigravity CLI/Core): ${agyTests.length} тестов | ✓ прошло: ${aPassed} | ✗ провалено: ${aFailed}\n`);
+
 // ─── Infrastructure requirements ─────────────────────────────────────────────
 console.log('══ ИНФРАСТРУКТУРА ═══════════════════════════════════════════');
-console.log('  T-01–T-52: filterFull() — без внешних зависимостей.');
-console.log('  T-53–T-59: dedupVacancies() / vacancyFingerprint() — без внешних зависимостей.');
-console.log('  T-60–T-67: checkFreshness() — без внешних зависимостей.');
-console.log('  Не требуют: hh.ru API, сетевые вызовы, база данных.');
+console.log('  T-01–T-52: filterFull() — scripts/lib/vacancy-core.js.');
+console.log('  T-53–T-59: dedupVacancies() / vacancyFingerprint() — scripts/lib/vacancy-core.js.');
+console.log('  T-60–T-67: checkFreshness() — scripts/lib/vacancy-core.js.');
+console.log('  T-68–T-74: salary, test-task, platform keys, CLI filter-pipeline & profile-store.');
+console.log('  Не требуют: hh.ru API, сетевые вызовы, внешние npm-пакеты.');
 console.log('');
 
-const totalFailed = failed + dFailed + fFailed;
+const totalFailed = failed + dFailed + fFailed + aFailed;
 process.exit(totalFailed > 0 ? 1 : 0);

@@ -58,6 +58,18 @@ Priority logic (determined dynamically by profession + geo). Select the most rel
 - [Supabase Careers](https://supabase.com/careers#positions) — open-source backend платформа
 - Добавлять карьерные страницы конкретных компаний по запросу пользователя
 
+**Level 2 — Подработка, Part-time, Проектная работа и Контракты (Side-Gig):**
+- **hh.ru (режим подработки)** — использовать `employment=part&employment=project&schedule=flexible` (подставляется автоматически через `buildHhSearchUrl()` при `engagement_type: ["part-time", "project"]` и `flexible_schedule: true`)
+- [LinkedIn Jobs (Part-time / Contract)](https://www.linkedin.com/jobs/search/?f_JT=P%2CC&f_WT=2) — удалённые part-time и contract позиции (`f_JT=P,C` + `f_WT=2` Remote) + поиск по постам (`#freelance`, `#contract`)
+- [Contra](https://contra.com/discover) — комиссионно-свободные контракты и проекты для инженеров, дизайнеров, аналитиков, продактов
+- [Arc.dev](https://arc.dev/remote-jobs) — удалённые freelance и contract роли в tech
+- [Braintrust](https://app.usebraintrust.com/jobs/) — высокооплачиваемые проектные контракты (IT, продукт, дизайн)
+- [Wellfound (Contract / Part-time)](https://wellfound.com/jobs) — стартапы с фильтром Contract / Part-time
+- [Toptal](https://toptal.com) — отборный высокоуровневый фриланс / парт-тайм (разработка, дизайн, финансы, продукт)
+- [Upwork](https://www.upwork.com) — крупные проектные контракты (обычно search-only / `draft_and_confirm` из-за коннектов)
+- [FL.ru](https://www.fl.ru/projects/) / [Kwork](https://kwork.ru/projects) — точечные проектные заказы (РФ/СНГ, search-only)
+- **Сообщества и доски контрактов:** Reddit (`r/forhire`, `r/freelance_forhire`), Hacker News «Who is hiring?» (поиск по `part-time` / `contract` / `freelance`), профильные Telegram-каналы с проектными и парт-тайм задачами
+
 **Level 3 — Telegram channels** (live, active — see `modes/telegram.md`)
 
 **hirify.me specifics:** AI-powered job matching platform. Supports resume upload and automatic vacancy matching. Check the personal feed on each run (login required). URL: https://hirify.me/

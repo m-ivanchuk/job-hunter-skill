@@ -1,0 +1,8 @@
+# Personal job-hunter data (profile, reports, run journal, per-run JSON state)
+# Never commit personal settings, links, resumes, or application history.
+data/
+
+# OS & Node artifacts
+.DS_Store
+node_modules/
+*.log

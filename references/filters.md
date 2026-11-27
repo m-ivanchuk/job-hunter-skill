@@ -1,5 +1,7 @@
 # Filtering and ranking reference
 
+> **Executable source of truth (Antigravity):** The canonical implementations of `requirementsBlock()`, `filterFull()`, `dedupVacancies()`, and `checkFreshness()` live in **`scripts/lib/vacancy-core.js`** and are executed deterministically by **`node scripts/filter-pipeline.js`** (Stage 2 of `modes/orchestrator.md`). Do not copy-paste JS manually into the browser console; update `scripts/lib/vacancy-core.js` and run `node references/tests.js` when changing filter logic.
+
 ## Profile criteria categories
 
 Each criterion in the user's profile belongs to exactly one category. These categories must never be mixed — an absence of information is never automatically a pass or a fail.
@@ -127,7 +129,7 @@ window.filterFull = (name, desc, vac, profile) => {
 };
 ```
 
-Initialise `filterFull` once at the top of each browser session, before the apply loop. The same function serves hh.ru and every other platform: pass title, description text, vacancy object and profile.
+Run Stage 2 via `node scripts/filter-pipeline.js --raw data/runs/YYYY-MM-DD/raw.json --profile data/profile.json --out data/runs/YYYY-MM-DD/filtered.json` — the same canonical `filterFull()` in `scripts/lib/vacancy-core.js` serves hh.ru and every other platform.
 
 **False positives (resolved rule).** A technology blocker that appears only in a block that does not count (nice-to-have, conditions, about the company) does not block the vacancy — `requirementsBlock()` returns an empty string in this case, so no tech blocker fires. A global blocker (industry, employer, geo) always blocks, wherever it appears. Doubtful cases (a term in an ambiguous position, e.g. a company description mentioning a tool as part of their product) go to the manual-review table; they are never auto-applied.
 
@@ -160,18 +162,15 @@ Skip silently any vacancy listed in the profile's `manual_reviewed` (the user al
 
 ---
 
-## ⛔ Agent 2 (Filter) — Exit checklist
+## ⛔ Stage 2 (Filter) — Exit checklist
 
-**Agent 2 may not return `filtered_vacancies[]` until ALL of the following are true:**
+**Stage 2 (`scripts/filter-pipeline.js`) must satisfy ALL of the following before handing `data/runs/YYYY-MM-DD/filtered.json` to Stage 3:**
 
-- [ ] `filterFull()` was applied to EVERY item in `raw_vacancies[]` — no item was skipped or sampled
-- [ ] 1С check used `requirementsBlock()` — only the requirements/duties blocks were checked for tech blockers, not the whole description (Bug 1 fix)
-- [ ] RU-only geo exclusion was applied using the full expanded regex — not just the word «Россия» or «Россия / Удалённо» (Bug 2 fix)
-- [ ] Every item has `filter_passed`, `blocked`, `needs_manual` flags set
-- [ ] Every blocked item has `blocked_reason` populated (which rule triggered it)
+- [ ] `filterFull()` was applied to EVERY item in `raw.json` — no item was skipped or sampled
+- [ ] Tech blockers used `requirementsBlock()` — only requirements/duties blocks were checked, not nice-to-have / conditions / about-company (Bug 1 & Bug 6 fixes)
+- [ ] RU-only geo exclusion used the full expanded regex — not just «Россия» (Bug 2 fix)
+- [ ] Every item has `filter_passed`, `blocked`, `needs_manual`, `freshness_status` flags set
+- [ ] Every blocked item has `blocked_reason` populated
 - [ ] Every `needs_manual` item has `manual_reason` populated
-- [ ] `dedupVacancies()` was called on the full `raw_vacancies[]` BEFORE `filterFull()` — see `references/dedup.md` and its Agent 1.5 exit checklist
-- [ ] Deduplication was checked against the full application history, not just the current run
-- [ ] `filtered_vacancies[]` has been written to in-session storage before returning to Orchestrator
-
-Filter results summary (counts of passed / blocked / needs_manual) must be logged to the in-session context so the Orchestrator can include them in the report.
+- [ ] `dedupVacancies()` ran on the full `raw.json` BEFORE `filterFull()` against the full application history (`application_history` + `*_applied_ids`)
+- [ ] `data/runs/YYYY-MM-DD/filtered.json` has been written and its summary counts verified

@@ -1,5 +1,7 @@
 # Freshness reference
 
+> **Executable source of truth (Antigravity):** Implemented in **`scripts/lib/vacancy-core.js`** (`checkFreshness`, `checkPendingItemFreshness`) and executed automatically by **`node scripts/filter-pipeline.js`** before `filterFull()`.
+
 ## Date fields — strict separation
 
 Each vacancy may carry up to four distinct date values. They are **never interchangeable**.
